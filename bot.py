@@ -643,6 +643,7 @@ def cycle(cfg, models, idx, db, execu):
         notify.send(f"[{execu.mode}] Ставка {m.sport}: {m.outcomes[i]} ({m.question}) @ {ask:.2f}, ${stake:.2f}, "
                     f"модель {100 * c['p'][i]:.0f}%, edge {100 * edge(c['p'][i], ask, rk):.1f} п.п.")
     log.info("Цикл завершён: кандидатов %d, поставлено %d, банк $%.2f", len(scored), placed, total)
+    STATE["last_cycle"] = datetime.now().strftime("%d.%m %H:%M") + f" (кандидатов {len(scored)}, ставок {placed})"
 
 
 def refresh(cfg):
@@ -679,8 +680,95 @@ def cmd_stats(cfg):
     print("Банк:", round(cfg["bankroll"] + db.realized(), 2), "| открыто на $", round(db.open_stake(), 2))
 
 
+
+# ======================= dashboard =======================
+import threading, base64, html as _html
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOG_BUF = deque(maxlen=80)
+STATE = {"last_cycle": "ещё не было", "mode": "paper"}
+
+
+class _BufHandler(logging.Handler):
+    def emit(self, record):
+        try:
+            LOG_BUF.append(self.format(record))
+        except Exception:
+            pass
+
+
+def _render(cfg):
+    db = DB(os.path.join(cfg["data_dir"], "bets.db"))
+    e = _html.escape
+    total = cfg["bankroll"] + db.realized()
+    rows = lambda q: db.c.execute(q).fetchall()
+    open_b = rows("SELECT * FROM bets WHERE status='open' ORDER BY id DESC")
+    last_b = rows("SELECT * FROM bets WHERE status!='open' ORDER BY settled_ts DESC LIMIT 30")
+    summ = db.summary()
+    pnl = db.realized()
+    tr = lambda b: ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%.2f</td><td>$%.2f</td><td>%.0f%%</td><td>%s</td></tr>" % (
+        e(str(b["ts"])[5:16]), e(b["sport"]), e(b["question"][:60]), e(b["outcome"]), b["price"], b["stake"],
+        100 * b["p_model"], (e(b["status"]) + (" %+.2f$" % b["pnl"] if b["status"] != "open" else ""))))
+    head = "<tr><th>Время</th><th>Спорт</th><th>Рынок</th><th>Ставка на</th><th>Цена</th><th>Сумма</th><th>Модель</th><th>Статус</th></tr>"
+    sm = "".join("<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td>$%.2f</td><td>%+.2f$</td></tr>" % (
+        e(r["sport"]), r["n"], r["w"] or 0, r["l"] or 0, r["staked"], r["pnl"]) for r in summ)
+    color = "#1a9850" if pnl >= 0 else "#d73027"
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30"><title>Sports Bot</title><style>
+:root{{--bg:#fff;--fg:#1c1c1e;--card:#f2f2f7;--line:#d0d0d5}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#111;--fg:#eee;--card:#1c1c1e;--line:#333}}}}
+body{{font-family:-apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:14px;max-width:900px;margin:auto}}
+.card{{background:var(--card);border-radius:12px;padding:12px;margin:10px 0}} .big{{font-size:28px;font-weight:700}}
+.wrap{{overflow-x:auto}} table{{border-collapse:collapse;width:100%;font-size:13px}} th,td{{padding:5px 7px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}}
+pre{{font-size:11px;white-space:pre-wrap;margin:0}}</style></head><body>
+<h2>Sports Bot <small>({e(STATE['mode'])})</small></h2>
+<div class="card"><div class="big">${total:,.2f}</div>
+Стартовый банк ${cfg['bankroll']:,.2f} · результат <b style="color:{color}">{pnl:+.2f}$</b> · в открытых ставках ${db.open_stake():.2f}<br>
+Сегодня: {db.realized_today():+.2f}$ · Последний цикл: {e(STATE['last_cycle'])}</div>
+<div class="card"><b>По видам спорта</b><div class="wrap"><table><tr><th>Спорт</th><th>Ставок</th><th>Win</th><th>Loss</th><th>Поставлено</th><th>PnL</th></tr>{sm or '<tr><td colspan=6>пока нет</td></tr>'}</table></div></div>
+<div class="card"><b>Открытые ставки ({len(open_b)})</b><div class="wrap"><table>{head}{''.join(map(tr, open_b)) or '<tr><td colspan=8>нет</td></tr>'}</table></div></div>
+<div class="card"><b>Последние закрытые</b><div class="wrap"><table>{head}{''.join(map(tr, last_b)) or '<tr><td colspan=8>нет</td></tr>'}</table></div></div>
+<div class="card"><b>Лог</b><pre>{e(chr(10).join(list(LOG_BUF)[-40:][::-1]))}</pre></div></body></html>"""
+
+
+def start_dashboard(cfg):
+    pwd = os.getenv("DASH_PASSWORD", "")
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if pwd:
+                try:
+                    given = base64.b64decode(self.headers.get("Authorization", "Basic ")[6:]).decode().split(":", 1)[1]
+                except Exception:
+                    given = None
+                if given != pwd:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="bot"')
+                    self.end_headers()
+                    return
+            try:
+                body = _render(cfg).encode("utf-8")
+                self.send_response(200)
+            except Exception as ex:
+                body = ("Ошибка: %s" % ex).encode("utf-8")
+                self.send_response(500)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+    port = int(os.getenv("PORT", "8080"))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("Дашборд запущен на порту %d", port)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    _h = _BufHandler(); _h.setFormatter(logging.Formatter("%(asctime)s %(message)s")); logging.getLogger().addHandler(_h)
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     cfg = load_cfg()
     if cmd == "download":
@@ -704,6 +792,9 @@ def main():
         db = DB(os.path.join(cfg["data_dir"], "bets.db"))
         execu = LiveExecutor() if cfg["mode"] == "live" else PaperExecutor()
         log.info("Старт в режиме %s", execu.mode)
+        STATE["mode"] = execu.mode
+        if cmd == "run":
+            start_dashboard(cfg)
         notify.send(f"Бот запущен, режим: {execu.mode}, банк ${cfg['bankroll'] + db.realized():.2f}")
         while True:
             try:
