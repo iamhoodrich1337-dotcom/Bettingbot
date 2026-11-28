@@ -200,18 +200,36 @@ class NBAModel:
 SACKMANN = "https://raw.githubusercontent.com/JeffSackmann/tennis_{tour}/master/{tour}_matches_{year}.csv"
 
 
+TENNIS_SOURCES = [
+    "https://raw.githubusercontent.com/JeffSackmann/tennis_{tour}/master/{tour}_matches_{year}.csv",
+    "https://cdn.jsdelivr.net/gh/JeffSackmann/tennis_{tour}@master/{tour}_matches_{year}.csv",
+    "https://huggingface.co/datasets/Aneeshers/tennis-sackmann-archive/resolve/main/{tour}/{tour}_matches_{year}.csv",
+    "https://raw.githubusercontent.com/Aneeshers/tennis-sackmann-archive/main/{tour}/{tour}_matches_{year}.csv",
+]
+
+
 def download_tennis(cfg):
     d = os.path.join(cfg["data_dir"], "tennis")
     os.makedirs(d, exist_ok=True)
+    got = 0
     for tour in cfg["tennis_tours"]:
         for y in cfg["tennis_years"]:
             path = os.path.join(d, f"{tour}_{y}.csv")
-            r = requests.get(SACKMANN.format(tour=tour, year=y), timeout=60)
-            if r.status_code == 200:
-                open(path, "wb").write(r.content)
-                print("ok", path)
-            else:
-                print("skip", tour, y, r.status_code)
+            for tpl in TENNIS_SOURCES:
+                url = tpl.format(tour=tour, year=y)
+                try:
+                    r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+                except Exception as e:
+                    log.info("tennis %s %s: %s -> ошибка %s", tour, y, url.split("/")[2], e)
+                    continue
+                if r.status_code == 200 and r.content[:10].startswith(b"tourney_id") and len(r.content) > 1000:
+                    open(path, "wb").write(r.content)
+                    log.info("tennis %s %s: ok (%s)", tour, y, url.split("/")[2])
+                    got += 1
+                    break
+                log.info("tennis %s %s: %s -> %s", tour, y, url.split("/")[2], r.status_code)
+    log.info("Теннис: загружено файлов %d", got)
+    return got
 
 
 def tennis_matches(cfg):
@@ -221,7 +239,7 @@ def tennis_matches(cfg):
         if f.endswith(".csv"):
             frames.append(pd.read_csv(os.path.join(d, f), low_memory=False))
     if not frames:
-        raise SystemExit("Нет данных тенниса. Запусти: python bot.py download")
+        raise SystemExit("Нет данных тенниса. Запусти: python bot.py train")
     df = pd.concat(frames)
     df = df[~df["score"].astype(str).str.contains("W/O|DEF", na=False)]
     df = df.dropna(subset=["winner_name", "loser_name", "tourney_date"])
@@ -255,7 +273,7 @@ def nba_games(cfg):
     d = os.path.join(cfg["data_dir"], "nba")
     frames = [pd.read_csv(os.path.join(d, f)) for f in sorted(os.listdir(d)) if f.endswith(".csv")] if os.path.isdir(d) else []
     if not frames:
-        raise SystemExit("Нет данных NBA. Запусти: python bot.py download")
+        raise SystemExit("Нет данных NBA. Запусти: python bot.py train")
     df = pd.concat(frames)
     games = []
     for gid, g in df.groupby("GAME_ID"):
@@ -508,6 +526,10 @@ def send(text):
     except Exception as e:
         log.warning("telegram: %s", e)
 
+class notify:
+    send = staticmethod(send)
+
+
 # ======================= main.py =======================
 
 
@@ -647,17 +669,22 @@ def cycle(cfg, models, idx, db, execu):
 
 
 def refresh(cfg):
-    """Скачать свежие данные и переобучить рейтинги. При ошибке остаются старые рейтинги."""
+    """Скачать свежие данные и переобучить рейтинги. Теннис и NBA независимы: сбой одного не ломает другое."""
     tp, np_ = paths(cfg)
+    ok = False
     try:
-        download_tennis(cfg); download_nba(cfg)
-        train_tennis(cfg).save(tp); train_nba(cfg).save(np_)
-        log.info("Рейтинги обновлены")
-        return True
+        download_tennis(cfg); train_tennis(cfg).save(tp); ok = True
+        log.info("Рейтинги тенниса обновлены")
     except (Exception, SystemExit) as e:
-        log.warning("Обновление рейтингов не удалось: %s", e)
-        notify.send(f"Не удалось обновить рейтинги: {e}")
-        return False
+        log.warning("Теннис: обновление не удалось: %s", e)
+        notify.send(f"Теннис: не удалось обновить рейтинги: {e}")
+    try:
+        download_nba(cfg); train_nba(cfg).save(np_); ok = True
+        log.info("Рейтинги NBA обновлены")
+    except (Exception, SystemExit) as e:
+        log.warning("NBA: обновление не удалось: %s", e)
+        notify.send(f"NBA: не удалось обновить рейтинги: {e}")
+    return ok
 
 
 def cmd_scan(cfg):
@@ -783,10 +810,11 @@ def main():
         cmd_stats(cfg)
     elif cmd in ("once", "run"):
         tp, np_ = paths(cfg)
-        if not (os.path.exists(tp) and os.path.exists(np_)):
+        if not (os.path.exists(tp) or os.path.exists(np_)):
             log.info("Рейтингов нет, первая загрузка данных (несколько минут)...")
-            if not refresh(cfg):
-                raise SystemExit("Не удалось построить рейтинги")
+            while not refresh(cfg):
+                log.warning("Не удалось построить ни один рейтинг, повтор через 10 минут")
+                time.sleep(600)
         models, idx = load_models(cfg)
         last_refresh = time.time()
         db = DB(os.path.join(cfg["data_dir"], "bets.db"))
